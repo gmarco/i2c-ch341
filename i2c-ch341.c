@@ -133,9 +133,7 @@ MODULE_PARM_DESC(frequency, "I2C clock frequency in hertz");
 
 static int ch341_usb_transfer(struct i2c_ch341_u2c *dev)
 {
-    int ret = 0;
-    int actual;
-    int i;
+    int ret, actual = 0;
 
     if (!dev->olen || !dev->ocount) {
         return -EINVAL;
@@ -145,51 +143,44 @@ static int ch341_usb_transfer(struct i2c_ch341_u2c *dev)
                        usb_sndbulkpipe(dev->usb_dev, dev->ep_out),
                        dev->obuffer, dev->olen, &actual,
                        DEFAULT_TIMEOUT);
-		
-    if (!ret) {
-        dev->ocount = 1;
-        for (i = 0; i < dev->ocount; i++) {
-            int tmpret;
-            memset(dev->ibuffer, 0, 256);
-            tmpret = usb_bulk_msg(dev->usb_dev,
-                                  usb_rcvbulkpipe(dev->usb_dev,
-                                                  dev->ep_in),
-                                  dev->ibuffer,
-                                  sizeof(dev->ibuffer), &actual,
-                                  DEFAULT_TIMEOUT);
-            if (dev->olen > 1 && dev->obuffer[0] == 0xaa && dev->obuffer[1] == 0x60) {
-                return 0; // set speed should not fail
-            }
-            //if (actual>0)
-            ret = tmpret;
-            //dev->ilen=actual;
-            if (dev->check_ack == 0 && (dev->ibuffer[0 ] & 0x80) != 0) { //detect chip write len 0
-                //dev_info(&dev->interface->dev,"_nackonly %d ",-EIO);
-                return -EIO;
-            }
-            if (ret == 0 && actual > 0) {
-                //dev_info(&dev->interface->dev,"__ibuf 0=%02x 1=%02x  ",dev->ibuffer[0],dev->ibuffer[1]);
-                ret = actual;
-                dev->ilen = actual;
-                /*switch (dev->ibuffer[actual - 1]&0x80) {
+    if (ret)
+        goto out;
 
-                case RESP_TIMEOUT:
-                    ret = -ETIMEDOUT;
-                    break;
-                case RESP_OK:
-                    ret = actual - 1;
-                    break;
-                default:
-                    //ret = 0;
-                    dev->ilen=actual;
-                    break;
-                }*/
-
-            }
-        }
+    if (actual != dev->olen) {
+        ret = -EIO;
+        goto out;
     }
+
+    if (dev->olen > 1 && dev->obuffer[0] == mCH341A_CMD_I2C_STREAM &&
+        dev->obuffer[1] == mCH341A_CMD_I2C_STM_SET) {
+        ret = 0;
+        goto out;
+    }
+
+    memset(dev->ibuffer, 0, sizeof(dev->ibuffer));
+    actual = 0;
+    ret = usb_bulk_msg(dev->usb_dev,
+                       usb_rcvbulkpipe(dev->usb_dev, dev->ep_in),
+                       dev->ibuffer, sizeof(dev->ibuffer), &actual,
+                       DEFAULT_TIMEOUT);
+    if (ret)
+        goto out;
+    if (actual <= 0 || actual > sizeof(dev->ibuffer)) {
+        ret = -EIO;
+        goto out;
+    }
+    dev->ilen = actual;
+    if (dev->check_ack == 0 && (dev->ibuffer[0] & 0x80)) {
+        ret = -EIO;
+        goto out;
+    }
+    ret = actual;
+
+out:
     dev->olen = 0;
     dev->ocount = 0;
+    if (ret < 0)
+        dev->ilen = 0;
     return ret;
 }
 
@@ -197,6 +188,8 @@ static int ch341_usb_transfer(struct i2c_ch341_u2c *dev)
 /* Send command (no data) */
 static int ch341_usb_cmd_msg(struct i2c_ch341_u2c *dev, u8 *msg, u8 len)
 {
+    if (!len || len > sizeof(dev->obuffer))
+        return -EINVAL;
     //dev_info(&dev->interface->dev,"%s",__FUNCTION__);
     memcpy(dev->obuffer, msg, len);
     dev->olen = len;
@@ -209,6 +202,10 @@ static int ch341_usb_cmd_read_addr(struct i2c_ch341_u2c *dev, u8 addr, u8 *data,
 {
     u8 msg0[256];
     int msgsize = 0, ret, ilen = datalen;
+
+    if (!datalen || datalen > mCH341A_CMD_I2C_STM_MAX ||
+        datalen > sizeof(msg0) - 6)
+        return -EINVAL;
     msg0[msgsize++] =    mCH341A_CMD_I2C_STREAM;
     msg0[msgsize++] =    mCH341A_CMD_I2C_STM_STA;
     msg0[msgsize++] =    mCH341A_CMD_I2C_STM_OUT | (recv_len ? 1 : 0); // 1 bytE
@@ -224,7 +221,12 @@ static int ch341_usb_cmd_read_addr(struct i2c_ch341_u2c *dev, u8 addr, u8 *data,
     ret = ch341_usb_cmd_msg(dev, msg0, msgsize);
 
     if (ret >= 0) {
-        memcpy(data, dev->ibuffer + (recv_len ? 0 : 1), dev->ilen - (recv_len ? 1 : 0));
+        int offset = recv_len ? 0 : 1;
+        int count = dev->ilen - offset;
+
+        if (count < datalen || count > sizeof(dev->ibuffer) - offset)
+            return -EIO;
+        memcpy(data, dev->ibuffer + offset, datalen);
     }
     return ret;
 
@@ -234,11 +236,13 @@ static int ch341_usb_cmd_write_addr(struct i2c_ch341_u2c *dev, u8 addr, u8 *data
     u8 msg0[256];
 
     int msgsize = 0, ret = -5;
+    if (datalen > sizeof(msg0) - 6 || datalen + 6 > sizeof(dev->obuffer))
+        return -EINVAL;
     msg0[msgsize++] = mCH341A_CMD_I2C_STREAM,
                       msg0[msgsize++] = mCH341A_CMD_I2C_STM_STA,
                                         msg0[msgsize++] =    mCH341A_CMD_I2C_STM_OUT | (datalen > 0 ? datalen + 1 : 0), // 1 byte
                                                 msg0[msgsize++] =    addr & 0xfe,
-                                                        dev->check_ack = 0; //(datalen>0);
+    dev->check_ack = 1;
     memcpy(msg0 + msgsize, data, datalen);
     msgsize += datalen;
 
@@ -325,11 +329,21 @@ static int ch341_usb_xfer(struct i2c_adapter *adapter, struct i2c_msg *msgs,
     struct i2c_msg *pmsg;
     int i, ret;
 
+    /*
+     * Each command below emits its own START and STOP. Do not silently
+     * pretend that a multi-message transfer is an atomic/repeated-start
+     * transaction.
+     */
+    if (num != 1)
+        return -EOPNOTSUPP;
+
     for (i = 0; i < num; i++) {
         pmsg = &msgs[i];
 
         if (pmsg->flags & I2C_M_RD) {
             int recv_len = pmsg->flags & I2C_M_RECV_LEN;
+            if (recv_len)
+                return -EOPNOTSUPP;
             dev->ilen = recv_len;
             ret = ch341_usb_cmd_read_addr(dev, pmsg->addr << 1 , pmsg->buf, pmsg->len, recv_len);
             if (recv_len && ret > 0) {
@@ -356,8 +370,7 @@ abort:
  */
 static u32 ch341_usb_func(struct i2c_adapter *a)
 {
-    return I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL ;/*|
-           I2C_FUNC_SMBUS_READ_BLOCK_DATA | I2C_FUNC_SMBUS_BLOCK_PROC_CALL;*/
+    return I2C_FUNC_I2C;
 }
 
 static const struct i2c_algorithm ch341_usb_algorithm = {
@@ -386,7 +399,7 @@ static int ch341_u2c_probe(struct usb_interface *interface,
     struct usb_device *udev;
     struct usb_host_interface *hostif = interface->cur_altsetting;
     struct i2c_ch341_u2c *dev;
-    const int ifnum = interface->altsetting[DEFAULT_CONFIGURATION].desc.bInterfaceNumber;
+    const int ifnum = hostif->desc.bInterfaceNumber;
     char *speed;
     int ret;
 
@@ -480,6 +493,9 @@ error:
 static void ch341_u2c_disconnect(struct usb_interface *interface)
 {
     struct i2c_ch341_u2c *dev = usb_get_intfdata(interface);
+
+    if (!dev)
+        return;
 
     i2c_del_adapter(&dev->adapter);
     usb_set_intfdata(interface, NULL);
